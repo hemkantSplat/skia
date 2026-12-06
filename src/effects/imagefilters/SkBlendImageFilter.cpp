@@ -69,6 +69,9 @@ private:
 
     MatrixCapability onGetCTMCapability() const override { return MatrixCapability::kComplex; }
 
+    // Both inputs are combined by an SkShaders::Blend shader into a backend device.
+    bool onSupportsRasterF16() const override { return true; }
+
     bool onAffectsTransparentBlack() const override {
         // An arbitrary runtime blender or an arithmetic runtime blender with k3 != 0 affects
         // transparent black.

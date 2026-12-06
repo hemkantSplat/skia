@@ -48,6 +48,9 @@ private:
 
     bool onAffectsTransparentBlack() const override { return true; }
 
+    // The shader is evaluated straight into a backend device.
+    bool onSupportsRasterF16() const override { return true; }
+
     MatrixCapability onGetCTMCapability() const override { return MatrixCapability::kComplex; }
 
     skif::FilterResult onFilterImage(const skif::Context&) const override;

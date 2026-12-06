@@ -63,6 +63,9 @@ private:
     friend void ::SkRegisterDisplacementMapImageFilterFlattenable();
     SK_FLATTENABLE_HOOKS(SkDisplacementMapImageFilter)
 
+    // Both inputs are sampled by the kDisplacement runtime shader into a backend device.
+    bool onSupportsRasterF16() const override { return true; }
+
     skif::FilterResult onFilterImage(const skif::Context&) const override;
 
     skif::LayerSpace<SkIRect> onGetInputLayerBounds(
