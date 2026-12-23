@@ -317,10 +317,19 @@ config("dawn_defines") {
   }
 }
 
+config("emdawnwebgpu_api_config") {
+  cflags = [ "--use-port=" +
+             rebase_path("../../out/emdawnwebgpu_m157/emdawnwebgpu_pkg/emdawnwebgpu.port.py",
+                         root_build_dir) ]
+  ldflags = cflags
+}
+
 group("dawn") {
-  public_deps = [ ":dawn_cmake" ]
-
-  public_configs = [ ":dawn_api_config" ]
-
-  all_dependent_configs = [ ":dawn_defines" ]
+  if (is_wasm) {
+    public_configs = [ ":emdawnwebgpu_api_config" ]
+  } else {
+    public_deps = [ ":dawn_cmake" ]
+    public_configs = [ ":dawn_api_config" ]
+    all_dependent_configs = [ ":dawn_defines" ]
+  }
 }

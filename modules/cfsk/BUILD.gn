@@ -23,6 +23,11 @@ static_library("cfsk") {
     "cfsk_text.cpp",
     "cfsk_unsupported.cpp",
   ]
+  if (is_wasm) {
+    assert(skia_enable_graphite && skia_use_dawn && skia_use_webgpu)
+    sources -= [ "cfsk_dawn_host.cpp" ]
+    sources += [ "cfsk_wasm_graphite_host.cpp" ]
+  }
   include_dirs = [ "../..", "//third_party/externals/vulkan-headers/include" ]
   deps = [
     "//:pathops",

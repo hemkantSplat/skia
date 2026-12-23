@@ -97,4 +97,8 @@ static_library("skcms") {
     ":skcms_TransformHsw",
     ":skcms_TransformSkx",
   ]
+  if (is_wasm) {
+    configs -= [ "//gn/skia:extra_flags" ]
+    cflags += [ "-fwasm-exceptions", "-sSUPPORT_LONGJMP=wasm" ]
+  }
 }

@@ -2,7 +2,12 @@
 #ifndef CFSK_DAWN_HOST_H
 #define CFSK_DAWN_HOST_H
 #include "cfsk_internal.h"
+#if defined(__EMSCRIPTEN__)
+#include <webgpu/webgpu_cpp.h>
+#include <thread>
+#else
 #include "dawn/native/DawnNative.h"
+#endif
 #include <atomic>
 #include <memory>
 
@@ -12,7 +17,12 @@ struct DawnErrors { std::atomic<bool> lost{false}, failed{false}; };
 struct DawnDevice {
     std::shared_ptr<DawnErrors> errors = std::make_shared<DawnErrors>();
     std::shared_ptr<void> blob_cache;
+#if defined(__EMSCRIPTEN__)
+    wgpu::Instance instance;
+    size_t browser_budget = 0;
+#else
     std::unique_ptr<dawn::native::Instance> instance;
+#endif
     wgpu::Adapter adapter;
     cfsk_dawn_adapter_info info{};
     wgpu::Device device;

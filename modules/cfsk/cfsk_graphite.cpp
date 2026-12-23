@@ -285,7 +285,11 @@ struct cfsk_context {
         precompile_stop.store(true);
         precompile_worker.join();
         census_forget(census.get());
+#if defined(__EMSCRIPTEN__)
+        if (value) value->submit(skgpu::graphite::SyncToCpu::kNo);
+#else
         if (value) value->submit(skgpu::graphite::SyncToCpu::kYes);
+#endif
         // Destroy Graphite before the pipeline callback storage and Dawn references.
         value.reset();
     }
@@ -329,7 +333,9 @@ cfsk_status recorder_ready(cfsk_recorder* recorder) {
 cfsk_status progress(cfsk_context* context) {
     auto status = context_ready(context);
     if (status != CFSK_OK) return status;
+#if !defined(__EMSCRIPTEN__)
     context->dawn.fInstance.ProcessEvents();
+#endif
     context->value->checkAsyncWorkCompletion();
     return context_ready(context);
 }
@@ -1018,6 +1024,12 @@ cfsk_status cfsk_context_capture_pipelines(cfsk_context* context, cfsk_data** ou
     return status;
 }
 
+#if defined(__EMSCRIPTEN__)
+cfsk_status cfsk_context_precompile_deferred(cfsk_context*, cfsk_bytes) {
+    CFSK_BEGIN;
+    return cfsk::unsupported("threaded Graphite precompile");
+}
+#else
 cfsk_status cfsk_context_precompile_deferred(cfsk_context* context, cfsk_bytes keys) {
     CFSK_BEGIN; CONTEXT_READY(context); CFSK_REQUIRE(cfsk::valid(keys));
     if (!keys.length) return CFSK_OK;
@@ -1076,6 +1088,8 @@ cfsk_status cfsk_context_precompile_deferred(cfsk_context* context, cfsk_bytes k
     return CFSK_OK;
 }
 
+#endif
+
 cfsk_status cfsk_context_precompile(cfsk_context* context, cfsk_bytes serialized_pipeline) {
     CFSK_BEGIN; CONTEXT_READY(context); CFSK_REQUIRE(cfsk::valid(serialized_pipeline) && serialized_pipeline.length);
     auto precompile = context->value->makePrecompileContext();
@@ -1102,7 +1116,6 @@ cfsk_status cfsk_surface_make_graphite(cfsk_recorder* recorder, const cfsk_image
     if (status == CFSK_OK) (*output)->gpu_context = recorder->context;
     return status;
 }
-#if !defined(__EMSCRIPTEN__)
 cfsk_status cfsk_surface_make_graphite_scratch(cfsk_recorder* recorder, const cfsk_image_info* info,
         uint8_t mipmapped, cfsk_surface** output) {
     CFSK_BEGIN; CFSK_OUTPUT(output); RECORDER_READY(recorder);
@@ -1128,7 +1141,6 @@ cfsk_status cfsk_surface_graphite_view(cfsk_surface* surface, cfsk_image** outpu
     if (status == CFSK_OK) (*output)->gpu_context = surface->gpu_context;
     return status;
 }
-#endif
 cfsk_status cfsk_surface_wrap_texture(cfsk_recorder* recorder, void* dawn_texture, const cfsk_image_info* info, cfsk_surface** output) {
     CFSK_BEGIN; CFSK_OUTPUT(output); RECORDER_READY(recorder); CFSK_REQUIRE(dawn_texture && cfsk::valid(info));
     auto backend = graphite::BackendTextures::MakeDawn(static_cast<WGPUTexture>(dawn_texture));
