@@ -9,6 +9,7 @@
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
+#include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
 #include "include/core/SkMaskFilter.h"
@@ -102,6 +103,11 @@ namespace cfsk {
 cfsk_status mesh_recorder_identity(cfsk_recorder*, const void**);
 std::vector<sk_sp<SkRuntimeEffect>> picture_known_effects(const cfsk_picture_resources* resources);
 extern thread_local std::string error;
+// Skia picks its CPU stages here, once, before the first call on any thread does work.
+inline void init() {
+    [[maybe_unused]] static const bool ready = (SkGraphics::Init(), true);
+}
+inline void begin() { init(); error.clear(); }
 inline cfsk_status fail(cfsk_status code, const char* message) { error = message; return code; }
 inline cfsk_status unsupported(const char* feature) { return fail(CFSK_UNSUPPORTED, feature); }
 inline SkRect rect(cfsk_rect r) { return SkRect::MakeLTRB(r.left, r.top, r.right, r.bottom); }
@@ -181,7 +187,7 @@ inline cfsk_status copy(const void* data, size_t count, size_t stride, void* out
     return CFSK_OK;
 }
 }
-#define CFSK_BEGIN cfsk::error.clear()
+#define CFSK_BEGIN cfsk::begin()
 #define CFSK_REQUIRE(condition) do { if (!(condition)) return cfsk::fail(CFSK_INVALID_ARGUMENT, #condition); } while (0)
 #define CFSK_OUTPUT(output) do { CFSK_REQUIRE(output); *(output) = nullptr; } while (0)
 #endif

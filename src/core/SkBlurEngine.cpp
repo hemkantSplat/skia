@@ -34,12 +34,14 @@
 #include "src/core/SkBitmapDevice.h"
 #include "src/core/SkDevice.h"
 #include "src/core/SkKnownRuntimeEffects.h"
+#include "src/core/SkRasterPool.h"
 #include "src/core/SkSpecialImage.h"
 #include "src/core/SkVx.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -153,15 +155,42 @@ private:
     const float fSigma;
 };
 
+// Blurs `lines` rows or columns of `length` pixels, each independent of the others. `blurLine(pass, i)`
+// blurs one; every thread has its own pass, because a pass holds the window it slides along a line.
+template <typename BlurLine>
+static void blur_lines(const PassMaker& maker, size_t bufferAlign, int lines, int length,
+                       BlurLine&& blurLine) {
+    struct Blurrer {
+        SkSTArenaAlloc<1024> alloc;
+        Pass* pass = nullptr;
+    };
+    // A pass costs half what the cheapest shader does.
+    const int strips = skcpu::RasterWorthSplitting(int64_t{length} * lines / 2)
+                               ? skcpu::RasterStripCount(lines, 8) : 1;
+    skcpu::RasterParallel<Blurrer>(
+            strips,
+            [&](Blurrer& b) {
+                b.pass = maker.makePass(
+                        b.alloc.makeBytesAlignedTo(maker.bufferSizeBytes(), bufferAlign), &b.alloc);
+                return true;
+            },
+            [&](Blurrer& b, int i) {
+                const SkIRect strip = skcpu::RasterStrip(SkIRect::MakeWH(1, lines), strips, i);
+                for (int line = strip.top(); line < strip.bottom(); ++line) {
+                    blurLine(b.pass, line);
+                }
+            });
+}
+
 // T is type of the pixel format for the color type.
 // This should only be used for 8bit color channels.
 template <typename T>
 static sk_sp<SkSpecialImage> eval_blur_passes(PassMaker* makerX, PassMaker* makerY,
                                               SkBitmap src, const SkIRect& originalSrcBounds,
-                                              const SkIRect& originalDstBounds,
-                                              SkArenaAlloc* alloc) {
+                                              const SkIRect& originalDstBounds) {
     static constexpr int N = sizeof(T) / sizeof(uint8_t);
     static_assert(N*sizeof(uint8_t) == sizeof(T), "N must be the the size of T in bytes.");
+    static constexpr size_t kBufferAlign = alignof(skvx::Vec<N, uint32_t>);
 
     SkIRect srcBounds = originalSrcBounds;
     SkIRect dstBounds = originalDstBounds;
@@ -181,10 +210,6 @@ static sk_sp<SkSpecialImage> eval_blur_passes(PassMaker* makerX, PassMaker* make
         return nullptr;
     }
     dst.eraseColor(SK_ColorTRANSPARENT);
-
-    auto buffer = alloc->makeBytesAlignedTo(std::max(makerX->bufferSizeBytes(),
-                                            makerY->bufferSizeBytes()),
-                                            alignof(skvx::Vec<N, uint32_t>));
 
     // Basic Plan: The three cases to handle
     // * Horizontal and Vertical - blur horizontally while copying values from the source to
@@ -208,16 +233,16 @@ static sk_sp<SkSpecialImage> eval_blur_passes(PassMaker* makerX, PassMaker* make
             auto dstAddr = reinterpret_cast<T*>(dst.getAddr(0, loopStart - dstBounds.top()));
 
             // Iterate over each row to calculate 1D blur along X.
-            Pass* pass = makerX->makePass(buffer, alloc);
-            for (int y = loopStart; y < loopEnd; ++y) {
+            const ptrdiff_t srcStride = src.rowBytesAsPixels();
+            const ptrdiff_t dstStride = dst.rowBytesAsPixels();
+            blur_lines(*makerX, kBufferAlign, loopEnd - loopStart, dstBounds.width(),
+                       [&](Pass* pass, int row) {
                 pass->blur<T>(srcBounds.left()  - dstBounds.left(),
                               srcBounds.right() - dstBounds.left(),
                               dstBounds.width(),
-                              srcAddr, 1,
-                              dstAddr, 1);
-                srcAddr += src.rowBytesAsPixels();
-                dstAddr += dst.rowBytesAsPixels();
-            }
+                              srcAddr + row * srcStride, 1,
+                              dstAddr + row * dstStride, 1);
+            });
         }
 
         // Set up the Y pass to blur from the full dst into the non-outset portion of dst
@@ -241,16 +266,14 @@ static sk_sp<SkSpecialImage> eval_blur_passes(PassMaker* makerX, PassMaker* make
             auto srcAddr = reinterpret_cast<T*>(src.getAddr(loopStart - srcBounds.left(), 0));
             auto dstAddr = reinterpret_cast<T*>(dst.getAddr(loopStart - dstBounds.left(), dstYOffset));
 
-            Pass* pass = makerY->makePass(buffer, alloc);
-            for (int x = loopStart; x < loopEnd; ++x) {
+            blur_lines(*makerY, kBufferAlign, loopEnd - loopStart, dstBounds.height(),
+                       [&](Pass* pass, int column) {
                 pass->blur<T>(srcBounds.top()    - dstBounds.top(),
                               srcBounds.bottom() - dstBounds.top(),
                               dstBounds.height(),
-                              srcAddr, src.rowBytesAsPixels(),
-                              dstAddr, dst.rowBytesAsPixels());
-                srcAddr += 1;
-                dstAddr += 1;
-            }
+                              srcAddr + column, src.rowBytesAsPixels(),
+                              dstAddr + column, dst.rowBytesAsPixels());
+            });
         }
     }
 
@@ -1198,7 +1221,7 @@ public:
         PassMaker* makerY = makeMaker(sigma.height());
 
         return eval_blur_passes<uint8_t>(makerX, makerY, src, originalSrcBounds,
-                                         originalDstBounds, &alloc);
+                                         originalDstBounds);
     }
 };
 
@@ -1266,7 +1289,7 @@ public:
         PassMaker* makerY = makeMaker(sigma.height());
 
         return eval_blur_passes<uint32_t>(makerX, makerY, src, originalSrcBounds,
-                                          originalDstBounds, &alloc);
+                                          originalDstBounds);
     }
 
 };

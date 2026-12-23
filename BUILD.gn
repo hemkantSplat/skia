@@ -133,6 +133,9 @@ config("skia_private") {
 
   # Temporary staging flag:
   defines += [ "SK_ENABLE_AVX512_OPTS" ]
+
+  # The AVX-512 raster stages round differently, so pixels would depend on the CPU.
+  defines += [ "SK_DISABLE_AVX512_OPTS" ]
 }
 
 # Any code that's linked into Skia-the-library should use this config via += skia_library_configs.

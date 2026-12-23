@@ -19,10 +19,12 @@ cfsk_status cfsk_abi_version(uint32_t* version) {
 }
 
 void cfsk_set_cpu_resource_cache_limit(size_t bytes) {
+    cfsk::init();
     SkGraphics::SetResourceCacheTotalByteLimit(bytes);
 }
 
 void cfsk_set_cpu_font_cache_limit(size_t bytes) {
+    cfsk::init();
     SkGraphics::SetFontCacheLimit(bytes);
 }
 

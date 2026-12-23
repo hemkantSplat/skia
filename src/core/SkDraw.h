@@ -21,10 +21,13 @@
 #include "src/core/SkMask.h"
 #include "src/core/SkZip.h"
 
+#include <functional>
+
 class SkArenaAlloc;
 class SkBitmap;
 class SkBlender;
 class SkBlitter;
+class SkData;
 class SkDevice;
 class SkGlyph;
 class SkMaskFilter;
@@ -203,6 +206,13 @@ public:
                       sk_sp<SkBlender>,
                       const SkPaint&,
                       bool skipColorXform) const;
+    /* Draws each three `positions` as drawVertices(three positions, kSrc, paint) would, in order.
+       makePaint(data) makes a paint whose shader reads `data`, a copy of `uniforms`;
+       writeTriangle(i, bytes) fills in that copy just before triangle i. Both run on pool threads. */
+    void drawTriangles(SkSpan<const SkPoint> positions,
+                       const SkData& uniforms,
+                       const std::function<SkPaint(sk_sp<SkData>)>& makePaint,
+                       const std::function<void(int, void*)>& writeTriangle) const;
     void drawAtlas(SkSpan<const SkRSXform>, SkSpan<const SkRect>, SkSpan<const SkColor>,
                    sk_sp<SkBlender>, const SkPaint&);
 

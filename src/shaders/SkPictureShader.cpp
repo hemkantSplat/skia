@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 class SkDiscardableMemory;
 
@@ -109,6 +110,11 @@ struct ImageFromPictureRec : public SkResourceCache::Rec {
 };
 
 } // namespace
+
+struct SkPictureShader::Tile {
+    ImageFromPictureKey key;
+    sk_sp<SkImage> image;
+};
 
 SkPictureShader::SkPictureShader(sk_sp<SkPicture> picture,
                                  SkTileMode tmx,
@@ -259,7 +265,8 @@ sk_sp<SkImage> SkPictureShader::CachedImageInfo::makeImage(sk_sp<SkSurface> surf
 sk_sp<SkShader> SkPictureShader::rasterShader(const SkMatrix& totalM,
                                               SkColorType dstColorType,
                                               SkColorSpace* dstColorSpace,
-                                              const SkSurfaceProps& propsIn) const {
+                                              const SkSurfaceProps& propsIn,
+                                              SkArenaAlloc* alloc) const {
     const int maxTextureSize_NotUsedForCPU = 0;
     CachedImageInfo info = CachedImageInfo::Make(fTile,
                                                  totalM,
@@ -273,19 +280,27 @@ sk_sp<SkShader> SkPictureShader::rasterShader(const SkMatrix& totalM,
     ImageFromPictureKey key(info.imageInfo.colorSpace(), info.imageInfo.colorType(),
                             fPicture->uniqueID(), fTile, info.tileScale, info.props);
 
-    sk_sp<SkImage> image;
-    if (!SkResourceCache::Find(key, ImageFromPictureRec::Visitor, &image)) {
-        image = info.makeImage(SkSurfaces::Raster(info.imageInfo, &info.props), fPicture.get());
-        if (!image) {
-            return nullptr;
-        }
+    // Held while rasterising, so threads that need the same tile wait for it instead of repeating it.
+    SkAutoMutexExclusive lock(fLiveTileMutex);
+    std::shared_ptr<const Tile> tile = fLiveTile.lock();
+    if (!tile || !(tile->key == key)) {
+        sk_sp<SkImage> image;
+        if (!SkResourceCache::Find(key, ImageFromPictureRec::Visitor, &image)) {
+            image = info.makeImage(SkSurfaces::Raster(info.imageInfo, &info.props), fPicture.get());
+            if (!image) {
+                return nullptr;
+            }
 
-        SkResourceCache::Add(new ImageFromPictureRec(key, image));
-        SkPicturePriv::AddedToCache(fPicture.get());
+            SkResourceCache::Add(new ImageFromPictureRec(key, image));
+            SkPicturePriv::AddedToCache(fPicture.get());
+        }
+        tile = std::make_shared<const Tile>(Tile{key, std::move(image)});
+        fLiveTile = tile;
     }
+    alloc->make<std::shared_ptr<const Tile>>(tile);
     // Scale the image to the original picture size.
     auto lm = SkMatrix::Scale(1.f/info.tileScale.width(), 1.f/info.tileScale.height());
-    return image->makeShader(fTmx, fTmy, SkSamplingOptions(fFilter), &lm);
+    return tile->image->makeShader(fTmx, fTmy, SkSamplingOptions(fFilter), &lm);
 }
 
 bool SkPictureShader::appendStages(const SkStageRec& rec, const SkShaders::MatrixRec& mRec) const {
@@ -298,7 +313,8 @@ bool SkPictureShader::appendStages(const SkStageRec& rec, const SkShaders::Matri
     bitmapShader = this->rasterShader(mRec.totalMatrix(),
                                       rec.fDstColorType,
                                       rec.fDstCS,
-                                      rec.fSurfaceProps);
+                                      rec.fSurfaceProps,
+                                      rec.fAlloc);
     if (!bitmapShader) {
         return false;
     }
@@ -311,7 +327,7 @@ bool SkPictureShader::appendStages(const SkStageRec& rec, const SkShaders::Matri
 SkShaderBase::Context* SkPictureShader::onMakeContext(const ContextRec& rec,
                                                       SkArenaAlloc* alloc) const {
     sk_sp<SkShader> bitmapShader = this->rasterShader(
-            rec.fMatrixRec.totalMatrix(), rec.fDstColorType, rec.fDstColorSpace, rec.fProps);
+            rec.fMatrixRec.totalMatrix(), rec.fDstColorType, rec.fDstColorSpace, rec.fProps, alloc);
     if (!bitmapShader) {
         return nullptr;
     }

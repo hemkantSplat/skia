@@ -699,8 +699,9 @@ namespace SK_OPTS_NS {
     using U16 = V<uint16_t>;
     using U8  = V<uint8_t >;
 
-    SI F   mad(F f, F m, F a) { return _mm256_fmadd_ps(f, m, a); }
-    SI F  nmad(F f, F m, F a) { return _mm256_fnmadd_ps(f, m, a); }
+    // No FMA in this section, and floor/ceil go through int32 as SSE2 does: both give the same bits.
+    SI F   mad(F f, F m, F a) { return a + f * m; }
+    SI F  nmad(F f, F m, F a) { return a - f * m; }
 
     SI F   min(F a, F b)     { return _mm256_min_ps(a,b);    }
     SI I32 min(I32 a, I32 b) { return (I32)_mm256_min_epi32((__m256i)a,(__m256i)b); }
@@ -711,14 +712,12 @@ namespace SK_OPTS_NS {
 
     SI F   abs_  (F v)       { return _mm256_and_ps(v, 0-v); }
     SI I32 abs_  (I32 v)     { return (I32)_mm256_abs_epi32((__m256i)v); }
-    SI F   floor_(F v)       { return _mm256_floor_ps(v);    }
-    SI F   ceil_(F v)        { return _mm256_ceil_ps(v);     }
     SI F   rcp_approx(F v)   { return _mm256_rcp_ps  (v);    }  // use rcp_fast instead
     SI F   rsqrt_approx(F v) { return _mm256_rsqrt_ps(v);    }
     SI F   sqrt_ (F v)       { return _mm256_sqrt_ps (v);    }
     SI F   rcp_precise (F v) {
         F e = rcp_approx(v);
-        return _mm256_fnmadd_ps(v, e, _mm256_set1_ps(2.0f)) * e;
+        return e * (2.0f - v * e);
     }
 
     SI I32 iround(F v)         { return (I32)_mm256_cvtps_epi32(v); }
@@ -735,6 +734,15 @@ namespace SK_OPTS_NS {
     SI F   if_then_else(I32 c, F   t, F   e) { return _mm256_blendv_ps(e, t, (__m256)c); }
     SI I32 if_then_else(I32 c, I32 t, I32 e) {
         return (I32)_mm256_blendv_ps((__m256)e, (__m256)t, (__m256)c);
+    }
+
+    SI F floor_(F v) {
+        F roundtrip = _mm256_cvtepi32_ps(_mm256_cvttps_epi32(v));
+        return roundtrip - if_then_else(roundtrip > v, F() + 1, F() + 0);
+    }
+    SI F ceil_(F v) {
+        F roundtrip = _mm256_cvtepi32_ps(_mm256_cvttps_epi32(v));
+        return roundtrip + if_then_else(roundtrip < v, F() + 1, F() + 0);
     }
 
     // NOTE: This version of 'all' only works with mask values (true == all bits set)
@@ -1659,11 +1667,9 @@ SI F from_half(U16 h) {
 #elif defined(SKRP_CPU_ML4)
     return _mm512_cvtph_ps((__m256i)h);
 
-#elif defined(SKRP_CPU_AVX2)
-    return _mm256_cvtph_ps((__m128i)h);
-
 #else
     // Remember, a half is 1-5-10 (sign-exponent-mantissa) with 15 exponent bias.
+    // AVX2 takes this path too: vcvtph2ps keeps the denormals that SSE2 flushes to zero.
     U32 sem = expand(h),
         s   = sem & 0x8000,
          em = sem ^ s;
@@ -1682,19 +1688,21 @@ SI U16 to_half(F f) {
 #elif defined(SKRP_CPU_ML4)
     return (U16)_mm512_cvtps_ph(f, _MM_FROUND_CUR_DIRECTION);
 
-#elif defined(SKRP_CPU_AVX2)
-    return (U16)_mm256_cvtps_ph(f, _MM_FROUND_CUR_DIRECTION);
-
 #else
     // Remember, a float is 1-8-23 (sign-exponent-mantissa) with 127 exponent bias.
+    // AVX2 takes this path too: vcvtps2ph rounds where SSE2 truncates.
     U32 sem = sk_bit_cast<U32>(f),
         s   = sem & 0x80000000,
          em = sem ^ s;
 
     // Convert to 1-5-10 half with 15 bias, flushing denorm halfs (including zero) to zero.
     auto denorm = (I32)em < 0x38800000;  // I32 comparison is often quicker, and always safe here.
-    return pack((U32)if_then_else(denorm, I32_(0)
-                                        , (I32)((s>>16) + (em>>13) - ((127-15)<<10))));
+    auto half = (U32)if_then_else(denorm, I32_(0)
+                                        , (I32)((s>>16) + (em>>13) - ((127-15)<<10)));
+#if defined(SKRP_CPU_AVX2)
+    half &= 0xffff;  // Past 65504 SSE2's pack() wraps; AVX2's would saturate.
+#endif
+    return pack(half);
 #endif
 }
 
@@ -1738,8 +1746,8 @@ static void restore_memory_contexts(
     }
 }
 
-#if defined(SKRP_CPU_SCALAR) || defined(SKRP_CPU_SSE2)
-    // In scalar and SSE2 mode, we always use precise math so we can have more predictable results.
+#if defined(SKRP_CPU_SCALAR) || defined(SKRP_CPU_SSE2) || defined(SKRP_CPU_AVX2)
+    // In scalar, SSE2 and AVX2 mode, we always use precise math so the results are the same bits.
     // Chrome will use the SSE2 implementation when --disable-skia-runtime-opts is set. (b/40042946)
     SI F rcp_fast(F v) { return rcp_precise(v); }
     SI F rsqrt(F v)    { return rcp_precise(sqrt_(v)); }
@@ -6125,7 +6133,7 @@ SI F floor_(F x) {
 #elif defined(SKRP_CPU_AVX2)
     __m256 lo,hi;
     split(x, &lo,&hi);
-    return join<F>(_mm256_floor_ps(lo), _mm256_floor_ps(hi));
+    return join<F>(SK_OPTS_NS::floor_(lo), SK_OPTS_NS::floor_(hi));
 #elif defined(SKRP_CPU_SSE41) || defined(SKRP_CPU_AVX)
     __m128 lo,hi;
     split(x, &lo,&hi);
@@ -6145,9 +6153,8 @@ SI F floor_(F x) {
 }
 
 SI int32_t ifloor_(float x) {
-#if defined(SK_CPU_ARM64) || defined(SKRP_CPU_SSE41) || defined(SKRP_CPU_AVX) ||     \
-        defined(SKRP_CPU_AVX2) || defined(SKRP_CPU_ML4) || defined(SKRP_CPU_LASX) || \
-        defined(SKRP_CPU_LSX)
+#if defined(SK_CPU_ARM64) || defined(SKRP_CPU_SSE41) || defined(SKRP_CPU_AVX) || \
+        defined(SKRP_CPU_ML4) || defined(SKRP_CPU_LASX) || defined(SKRP_CPU_LSX)
     return (int32_t)floorf(x);
 #else
     int32_t trunc = (int32_t)x;

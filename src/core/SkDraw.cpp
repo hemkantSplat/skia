@@ -50,6 +50,7 @@
 #include "src/core/SkPathEffectBase.h"
 #include "src/core/SkPathPriv.h"
 #include "src/core/SkRasterClip.h"
+#include "src/core/SkRasterPool.h"
 #include "src/core/SkRectPriv.h"
 #include "src/core/SkScan.h"
 #include "src/core/SkTLazy.h"
@@ -628,6 +629,11 @@ bool Draw::computeConservativeLocalClipBounds(SkRect* localBounds) const {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+// A plain colour is a memset or a short blend: only paints that run a shader or filter per pixel split.
+static bool paint_worth_splitting(const SkPaint& paint) {
+    return paint.getShader() || paint.getColorFilter() || !paint.asBlendMode().has_value();
+}
+
 void Draw::drawPaint(const SkPaint& paint) const {
     SkDEBUGCODE(this->validate();)
 
@@ -637,6 +643,23 @@ void Draw::drawPaint(const SkPaint& paint) const {
 
     SkIRect devRect;
     devRect.setWH(fDst.width(), fDst.height());
+
+    SkIRect area = devRect;
+    if (paint_worth_splitting(paint) && !paint.getMaskFilter() && area.intersect(fRC->getBounds()) &&
+        RasterWorthSplitting(area)) {
+        const int strips = RasterStripCount(area.height(), 8);
+        RasterParallel<SkAutoBlitterChoose>(
+                strips,
+                [&](SkAutoBlitterChoose& blitter) {
+                    return blitter.choose(*this, nullptr, paint, SkRect::Make(devRect)) != nullptr;
+                },
+                [&](SkAutoBlitterChoose& blitter, int i) {
+                    SkRasterClip clip(*fRC);
+                    clip.op(RasterStrip(area, strips, i), SkClipOp::kIntersect);
+                    SkScan::FillIRect(devRect, clip, blitter.get());
+                });
+        return;
+    }
 
     SkAutoBlitterChoose blitter(*this, nullptr, paint, SkRect::Make(devRect));
     SkScan::FillIRect(devRect, *fRC, blitter.get());
@@ -767,6 +790,30 @@ void Draw::drawRect(const SkRect& prePaintRect,
 
     SkIRect ir = bbox.roundOut();
     if (fRC->quickReject(ir)) {
+        return;
+    }
+
+    // ComputeRectType sent mask filters to the path case, and `ir` fits in SkFixed.
+    // AntiFillRect rounds a rect of one row differently, and a strip of any clip but a rect can hold one row.
+    const bool cutsClean = !paint.isAntiAlias() || fRC->isRect();
+    SkIRect area = ir;
+    if (rtype == RectType::kFill && cutsClean && paint_worth_splitting(paint) && area.intersect(fRC->getBounds()) &&
+        RasterWorthSplitting(area)) {
+        const int strips = RasterStripCount(area.height(), 8);
+        RasterParallel<SkAutoBlitterChoose>(
+                strips,
+                [&](SkAutoBlitterChoose& blitter) {
+                    return blitter.choose(*this, matrix, paint, devRect) != nullptr;
+                },
+                [&](SkAutoBlitterChoose& blitter, int i) {
+                    SkRasterClip clip(*fRC);
+                    clip.op(RasterStrip(area, strips, i), SkClipOp::kIntersect);
+                    if (paint.isAntiAlias()) {
+                        SkScan::AntiFillRect(devRect, clip, blitter.get());
+                    } else {
+                        SkScan::FillRect(devRect, clip, blitter.get());
+                    }
+                });
         return;
     }
 

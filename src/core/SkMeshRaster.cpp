@@ -4,6 +4,13 @@
 #include "src/core/SkRuntimeEffectPriv.h"
 #include "src/core/SkBitmapDevice.h"
 #include "src/core/SkVertState.h"
+#include "src/core/SkAutoBlitterChoose.h"
+#include "src/core/SkDraw.h"
+#include "src/core/SkRasterClip.h"
+#include "src/core/SkRasterPool.h"
+#include "src/core/SkScan.h"
+#include "include/core/SkBitmap.h"
+#include "include/core/SkData.h"
 #include "src/effects/colorfilters/SkColorSpaceXformColorFilter.h"
 #include "src/sksl/ir/SkSLProgram.h"
 #include "include/core/SkBlender.h"
@@ -15,7 +22,10 @@
 #include "include/core/SkMatrix.h"
 #include "include/core/SkSurface.h"
 #include "include/core/SkVertices.h"
+#include "include/private/SkTo.h"
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace {
 int components(SkMeshSpecification::Varying::Type type) { return (static_cast<int>(type) % 4) + 1; }
@@ -163,66 +173,158 @@ void SkMeshRasterPriv::Draw(SkBitmapDevice* device, const SkMesh& mesh,
             sk_ref_sp(mesh.spec()->colorSpace()), destination);
         fragment.child(p + "xform") = std::move(xform);
     }
-    auto evaluation = SkSurfaces::Raster(SkImageInfo::Make(groups, 1, kRGBA_F32_SkColorType,
-        kPremul_SkAlphaType, sk_ref_sp(mesh.spec()->colorSpace())));
-    if (!evaluation) return;
     const size_t count = mesh.vertexCount();
-    std::vector<float> values(count * groups * 4);
-    std::vector<float> attrs(mesh.spec()->attributes().size() * 4);
-    std::vector<SkPoint> positions(count);
     const auto* vertices = static_cast<const uint8_t*>(
         static_cast<const SkMeshPriv::VB*>(mesh.vertexBuffer())->peek()) + mesh.vertexOffset();
     const auto* instances = mesh.instanceBuffer() ? static_cast<const uint8_t*>(
         static_cast<const SkMeshPriv::VB*>(mesh.instanceBuffer())->peek()) + mesh.instanceOffset() : nullptr;
     const uint16_t* indices = mesh.indexBuffer() ? reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(
         static_cast<const SkMeshPriv::IB*>(mesh.indexBuffer())->peek()) + mesh.indexOffset()) : nullptr;
+    const size_t instanceCount = instances ? mesh.instanceCount() : 1;
     size_t position_slot = 0;
     for (const auto& v : SkMeshSpecificationPriv::Varyings(*mesh.spec())) {
         if (v.name.equals("position")) break;
         position_slot += components(v.type);
     }
-    for (size_t instance = 0; instance < (instances ? mesh.instanceCount() : 1); ++instance) {
+
+    const SkRuntimeEffect::Uniform* attrsU = program.vertex->findUniform(p + "attrs");
+    const SkRuntimeEffect::Uniform* baryU = program.fragment->findUniform(p + "bary");
+    const SkRuntimeEffect::Uniform* valuesU = program.fragment->findUniform(p + "values");
+    if (!attrsU || !baryU || !valuesU) return;
+    const size_t attrsOffset = attrsU->offset;
+    const size_t baryOffset = baryU->offset;
+    const size_t valuesOffset = valuesU->offset;
+    const size_t attrsFloats = mesh.spec()->attributes().size() * 4;
+    const auto specAttrs = mesh.spec()->attributes();
+    const size_t vStride = mesh.spec()->stride();
+    const size_t iStride = mesh.spec()->instanceStride();
+    const SkImageInfo evalInfo = SkImageInfo::Make(groups, 1, kRGBA_F32_SkColorType,
+        kPremul_SkAlphaType, sk_ref_sp(mesh.spec()->colorSpace()));
+    const SkIRect evaluationRect = SkIRect::MakeWH(groups, 1);
+    const SkRasterClip evaluationClip(evaluationRect);
+    const void* baseVUniforms = vertex.uniforms()->data();
+    const size_t vUniformSize = vertex.uniforms()->size();
+    const auto vChildren = vertex.children();
+
+    // Vertex stages read no destination pixels, so every vertex evaluates before any triangle draws.
+    std::vector<float> values(instanceCount * count * groups * 4);
+    std::vector<SkPoint> positions(instanceCount * count);
+
+    // One thread's evaluation of the vertex stage: a row of `groups` pixels per vertex.
+    struct Evaluation {
+        SkBitmap pixels;
+        sk_sp<SkData> uniforms;
+        float* attributes = nullptr;
+        skcpu::Draw draw;
+        SkAutoBlitterChoose blitter;
+    };
+    auto prepare = [&](Evaluation& e) {
+        if (!e.pixels.tryAllocPixels(evalInfo)) return false;
+        e.uniforms = SkData::MakeWithCopy(baseVUniforms, vUniformSize);
+        e.attributes = reinterpret_cast<float*>(
+            static_cast<uint8_t*>(e.uniforms->writable_data()) + attrsOffset);
+        SkPaint paint;
+        paint.setBlendMode(SkBlendMode::kSrc);
+        paint.setShader(program.vertex->makeShader(e.uniforms, vChildren));
+        e.draw.fDst = e.pixels.pixmap();
+        e.draw.fCTM = &SkMatrix::I();
+        e.draw.fRC = &evaluationClip;
+        return e.blitter.choose(e.draw, nullptr, paint, SkRect::Make(evaluationRect)) != nullptr;
+    };
+    auto evaluate = [&](Evaluation& e, size_t instance) {
         for (size_t v = 0; v < count; ++v) {
+            std::memset(e.attributes, 0, attrsFloats * sizeof(float));
             size_t a_index = 0;
-            for (const auto& a : mesh.spec()->attributes()) {
+            for (const auto& a : specAttrs) {
                 const auto* data = a.rate == SkMeshSpecification::Attribute::Rate::kInstance ?
-                    instances + instance * mesh.spec()->instanceStride() : vertices + v * mesh.spec()->stride();
-                float* out = attrs.data() + a_index++ * 4;
+                    instances + instance * iStride : vertices + v * vStride;
+                float* out = e.attributes + a_index++ * 4;
                 if (a.type == SkMeshSpecification::Attribute::Type::kUByte4_unorm) {
                     for (int c = 0; c < 4; ++c) out[c] = data[a.offset + c] * (1.f / 255.f);
                 } else { std::memcpy(out, data + a.offset, SkMeshSpecificationPriv::AttrTypeByteSize(a.type)); }
             }
-            vertex.uniform(p + "attrs").set(attrs.data(), static_cast<int>(attrs.size()));
-            SkPaint evaluate;
-            evaluate.setBlendMode(SkBlendMode::kSrc);
-            evaluate.setShader(vertex.makeShader());
-            evaluation->getCanvas()->drawPaint(evaluate);
-            SkPixmap pixmap;
-            evaluation->peekPixels(&pixmap);
-            float* output = values.data() + v * groups * 4;
-            std::memcpy(output, pixmap.addr(), groups * 4 * sizeof(float));
-            positions[v] = {output[position_slot], output[position_slot + 1]};
+            SkScan::FillIRect(evaluationRect, evaluationClip, e.blitter.get());
+            const size_t at = instance * count + v;
+            float* output = values.data() + at * groups * 4;
+            std::memcpy(output, e.pixels.pixmap().addr(), groups * 4 * sizeof(float));
+            positions[at] = {output[position_slot], output[position_slot + 1]};
         }
+    };
+    constexpr size_t kBatch = 64;
+    // Evaluating an instance costs half what a triangle does.
+    const int batches = instanceCount < 2 * SK_RASTER_PARALLEL_MIN_TRIANGLES
+                                ? 1 : SkToInt((instanceCount + kBatch - 1) / kBatch);
+    if (!skcpu::RasterParallel<Evaluation>(batches, prepare, [&](Evaluation& e, int batch) {
+            const size_t end = batches == 1 ? instanceCount : std::min(instanceCount, (batch + 1) * kBatch);
+            for (size_t instance = batch * kBatch; instance < end; ++instance) evaluate(e, instance);
+        })) {
+        return;
+    }
+
+    // Collect triangles and precompute each triangle's column-major 3x3 barycentric matrix once.
+    std::vector<SkPoint> triangles;
+    std::vector<uint32_t> triangleIds;
+    std::vector<float> bary9s;
+    {
+        VertState probe(count, indices, mesh.indexCount());
+        auto probeProc = probe.chooseProc(mesh.mode() == SkMesh::Mode::kTriangles ?
+            SkVertices::kTriangles_VertexMode : SkVertices::kTriangleStrip_VertexMode);
+        size_t trisPerInst = 0;
+        while (probeProc(&probe)) ++trisPerInst;
+        triangles.reserve(instanceCount * trisPerInst * 3);
+        triangleIds.reserve(instanceCount * trisPerInst * 3);
+        bary9s.reserve(instanceCount * trisPerInst * 9);
+    }
+    const SkPoint weights[] = {{1, 0}, {0, 1}, {0, 0}};
+    for (size_t instance = 0; instance < instanceCount; ++instance) {
         VertState state(count, indices, mesh.indexCount());
         auto proc = state.chooseProc(mesh.mode() == SkMesh::Mode::kTriangles ?
             SkVertices::kTriangles_VertexMode : SkVertices::kTriangleStrip_VertexMode);
         while (proc(&state)) {
-            const int ids[] = {state.f0, state.f1, state.f2};
-            const SkPoint triangle[] = {positions[ids[0]], positions[ids[1]], positions[ids[2]]};
-            const SkPoint weights[] = {{1, 0}, {0, 1}, {0, 0}};
+            const uint32_t i0 = static_cast<uint32_t>(instance * count + static_cast<size_t>(state.f0));
+            const uint32_t i1 = static_cast<uint32_t>(instance * count + static_cast<size_t>(state.f1));
+            const uint32_t i2 = static_cast<uint32_t>(instance * count + static_cast<size_t>(state.f2));
+            const SkPoint tri[3] = {positions[i0], positions[i1], positions[i2]};
             SkMatrix bary;
-            if (!bary.setPolyToPoly(triangle, weights)) continue;
-            fragment.uniform(p + "bary") = bary;
-            std::vector<float> triangle_values(groups * 12);
-            for (int v = 0; v < 3; ++v) {
-                std::memcpy(triangle_values.data() + v * groups * 4, values.data() + ids[v] * groups * 4,
-                            groups * 4 * sizeof(float));
-            }
-            fragment.uniform(p + "values").set(triangle_values.data(), static_cast<int>(triangle_values.size()));
-            SkPaint shaded = paint;
-            shaded.setShader(fragment.makeShader()->makeWithWorkingColorSpace(working, destination));
-            auto geometry = SkVertices::MakeCopy(SkVertices::kTriangles_VertexMode, 3, triangle, nullptr, nullptr);
-            device->drawVertices(geometry.get(), SkBlender::Mode(SkBlendMode::kSrc), shaded, false);
+            if (!bary.setPolyToPoly(SkSpan(tri, 3), weights)) continue;
+            triangles.push_back(tri[0]);
+            triangles.push_back(tri[1]);
+            triangles.push_back(tri[2]);
+            triangleIds.push_back(i0);
+            triangleIds.push_back(i1);
+            triangleIds.push_back(i2);
+            bary9s.push_back(bary.get(0)); bary9s.push_back(bary.get(3)); bary9s.push_back(bary.get(6));
+            bary9s.push_back(bary.get(1)); bary9s.push_back(bary.get(4)); bary9s.push_back(bary.get(7));
+            bary9s.push_back(bary.get(2)); bary9s.push_back(bary.get(5)); bary9s.push_back(bary.get(8));
         }
     }
+    if (triangles.empty()) return;
+
+    // As SkBitmapDevice::BDDraw: the device's pixels, matrix and clip.
+    skcpu::Draw draw;
+    if (!device->accessPixels(&draw.fDst)) draw.fDst.reset(device->imageInfo(), nullptr, 0);
+    draw.fCTM = &device->localToDevice();
+    draw.fRC = &device->fRCStack.rc();
+    const auto fChildren = fragment.children();
+    const size_t groupBytes = static_cast<size_t>(groups) * 4 * sizeof(float);
+    const size_t groupFloats = static_cast<size_t>(groups) * 4;
+    draw.drawTriangles(
+        triangles,
+        *fragment.uniforms(),
+        [&](sk_sp<SkData> localUniforms) {
+            SkPaint shaded = paint;
+            shaded.setShader(program.fragment->makeShader(std::move(localUniforms), fChildren)
+                ->makeWithWorkingColorSpace(working, destination));
+            return shaded;
+        },
+        [&](int t, void* uniformBytes) {
+            auto* dst = static_cast<uint8_t*>(uniformBytes);
+            std::memcpy(dst + baryOffset, bary9s.data() + static_cast<size_t>(t) * 9, 9 * sizeof(float));
+            uint8_t* vDst = dst + valuesOffset;
+            for (int v = 0; v < 3; ++v) {
+                std::memcpy(vDst + static_cast<size_t>(v) * groupBytes,
+                            values.data() + static_cast<size_t>(triangleIds[static_cast<size_t>(t) * 3 + v]) * groupFloats,
+                            groupBytes);
+            }
+        });
 }

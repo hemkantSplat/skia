@@ -17,7 +17,10 @@
 #include "include/core/SkSize.h"
 #include "include/core/SkSurfaceProps.h"
 #include "include/core/SkTypes.h"
+#include "include/private/SkMutex.h"
 #include "src/shaders/SkShaderBase.h"
+
+#include <memory>
 
 class SkArenaAlloc;
 class SkColorSpace;
@@ -87,7 +90,14 @@ private:
     sk_sp<SkShader> rasterShader(const SkMatrix&,
                                  SkColorType dstColorType,
                                  SkColorSpace* dstColorSpace,
-                                 const SkSurfaceProps& props) const;
+                                 const SkSurfaceProps& props,
+                                 SkArenaAlloc*) const;
+
+    // The tile the live blitters of this shader read. Raster threads share it even when the
+    // resource cache has no room; the arenas own it, so the shader itself keeps no pixels.
+    struct Tile;
+    mutable SkMutex                   fLiveTileMutex;
+    mutable std::weak_ptr<const Tile> fLiveTile SK_GUARDED_BY(fLiveTileMutex);
 
     sk_sp<SkPicture>    fPicture;
     SkRect              fTile;

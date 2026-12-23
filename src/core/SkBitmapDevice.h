@@ -134,6 +134,7 @@ public:
 private:
     friend class SkDrawTiler;
     friend class SkSurface_Raster;
+    friend struct SkMeshRasterPriv;
 
     class BDDraw;
 

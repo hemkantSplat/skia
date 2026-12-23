@@ -11,6 +11,7 @@
 #include "include/core/SkColor.h"
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkColorType.h"
+#include "include/core/SkData.h"
 #include "include/core/SkImageInfo.h"
 #include "include/core/SkMatrix.h"
 #include "include/core/SkPaint.h"
@@ -33,6 +34,7 @@
 #include "src/core/SkCoreBlitters.h"
 #include "src/core/SkDraw.h"
 #include "src/core/SkRasterClip.h"
+#include "src/core/SkRasterPool.h"
 #include "src/core/SkScan.h"
 #include "src/core/SkSurfacePriv.h"
 #include "src/core/SkVertState.h"
@@ -41,10 +43,14 @@
 #include "src/shaders/SkTransformShader.h"
 #include "src/shaders/SkTriColorShader.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 class SkBlitter;
 
@@ -185,6 +191,47 @@ static void fill_triangle(const VertState& state, SkBlitter* blitter, const SkRa
 }
 
 namespace skcpu {
+// SkScan::FillTriangle clips anything larger geometrically, which moves edges when the clip is a strip.
+static bool fits_strips(const SkRect& devBounds) {
+    constexpr float kLimit = SK_MaxS16 >> 1;
+    return SkRect::MakeLTRB(-kLimit, -kLimit, kLimit, kLimit).contains(devBounds);
+}
+
+// About how many pixels a triangle fills inside `area`.
+static int64_t covered_pixels(const SkRect& bounds, const SkIRect& area) {
+    SkRect inside = SkRect::Make(area);
+    return inside.intersect(bounds) ? static_cast<int64_t>(inside.width() * inside.height() / 2) : 0;
+}
+
+// Strips of `area` and, in draw order, the triangles that reach each one.
+struct TriangleStrips {
+    TriangleStrips(const SkIRect& area, bool columns)
+            : fArea(area)
+            , fColumns(columns)
+            , fIds(columns ? RasterStripCount(area.width(), 16)
+                           : RasterStripCount(area.height(), 8)) {}
+
+    int count() const { return static_cast<int>(fIds.size()); }
+    SkIRect strip(int i) const { return RasterStrip(fArea, this->count(), i, fColumns); }
+
+    // `bounds` passed fits_strips, so it converts to int; the extra pixel each way covers rounding.
+    void add(int id, const SkRect& bounds) {
+        const int start = fColumns ? fArea.left() : fArea.top();
+        const int length = fColumns ? fArea.width() : fArea.height();
+        const int first = static_cast<int>(std::floor(fColumns ? bounds.fLeft : bounds.fTop)) - 1;
+        const int end = static_cast<int>(std::ceil(fColumns ? bounds.fRight : bounds.fBottom)) + 1;
+        for (int i = static_cast<int>(static_cast<int64_t>(std::max(first - start, 0)) * this->count() / length);
+             i < this->count() && (fColumns ? this->strip(i).left() : this->strip(i).top()) < end;
+             ++i) {
+            fIds[i].push_back(id);
+        }
+    }
+
+    const SkIRect fArea;
+    const bool fColumns;
+    std::vector<std::vector<int>> fIds;
+};
+
 void Draw::drawFixedVertices(const SkVertices* vertices,
                              sk_sp<SkBlender> blender,
                              const SkPaint& paint,
@@ -235,17 +282,17 @@ void Draw::drawFixedVertices(const SkVertices* vertices,
     // Explicit texture coords can't contain perspective - only the CTM can.
     const bool usePerspective = fCTM->hasPerspective();
 
-    SkTriColorShader* triColorShader = nullptr;
     SkPMColor4f* dstColors = nullptr;
+    bool colorsAreOpaque = false;
     if (colors) {
         dstColors =
                 convert_colors(colors, vertexCount, fDst.colorSpace(), outerAlloc, skipColorXform);
-        triColorShader = outerAlloc->make<SkTriColorShader>(compute_is_opaque(colors, vertexCount),
-                                                            usePerspective);
+        colorsAreOpaque = compute_is_opaque(colors, vertexCount);
     }
 
     // Combines per-vertex colors with 'shader' using 'blender'.
-    auto applyShaderColorBlend = [&](SkShader* shader) -> sk_sp<SkShader> {
+    auto applyShaderColorBlend = [&](SkShader* shader,
+                                     SkTriColorShader* triColorShader) -> sk_sp<SkShader> {
         if (!colors) {
             return sk_ref_sp(shader);
         }
@@ -268,43 +315,101 @@ void Draw::drawFixedVertices(const SkVertices* vertices,
     // If there are separate texture coords then we need to insert a transform shader to update
     // a matrix derived from each triangle's coords. In that case we will fold the CTM into
     // each update and use an identity matrix.
-    SkTransformShader* transformShader = nullptr;
-    const SkMatrix* ctm = fCTM;
-    if (texCoords && texCoords != positions) {
-        paintShader = transformShader = outerAlloc->make<SkTransformShader>(*as_SB(paintShader),
-                                                                            usePerspective);
-        ctm = &SkMatrix::I();
-    }
-    sk_sp<SkShader> blenderShader = applyShaderColorBlend(paintShader);
-
-    SkPaint finalPaint{paint};
-    finalPaint.setShader(std::move(blenderShader));
-
-    VertState state(vertexCount, indices, indexCount);
-    VertState::Proc vertProc = state.chooseProc(info.mode());
+    const bool useTransformShader = texCoords && texCoords != positions;
+    const SkMatrix* ctm = useTransformShader ? &SkMatrix::I() : fCTM;
     SkSurfaceProps props = SkSurfacePropsCopyOrDefault(fProps);
 
-    auto blitter = SkCreateRasterPipelineBlitter(fDst,
-                                                 finalPaint,
-                                                 *ctm,
-                                                 outerAlloc,
-                                                 fRC->clipShader(),
-                                                 props,
-                                                 SkRect::MakeEmpty());
-    if (!blitter) {
-        return;
-    }
-    while (vertProc(&state)) {
-        if (triColorShader && !triColorShader->update(ctmInverse, positions, dstColors,
-                                                      state.f0, state.f1, state.f2)) {
-            continue;
+    // One thread's blitter, and the shaders it reads that change with every triangle.
+    struct Filler {
+        SkSTArenaAlloc<4096> alloc;
+        SkTriColorShader* triColorShader = nullptr;
+        SkTransformShader* transformShader = nullptr;
+        SkPaint paint;
+        SkBlitter* blitter = nullptr;
+    };
+    auto prepare = [&](Filler& filler) {
+        SkShader* shader = paintShader;
+        if (colors) {
+            filler.triColorShader =
+                    filler.alloc.make<SkTriColorShader>(colorsAreOpaque, usePerspective);
+        }
+        if (useTransformShader) {
+            shader = filler.transformShader =
+                    filler.alloc.make<SkTransformShader>(*as_SB(paintShader), usePerspective);
+        }
+        filler.paint = paint;
+        filler.paint.setShader(applyShaderColorBlend(shader, filler.triColorShader));
+        filler.blitter = SkCreateRasterPipelineBlitter(fDst,
+                                                       filler.paint,
+                                                       *ctm,
+                                                       &filler.alloc,
+                                                       fRC->clipShader(),
+                                                       props,
+                                                       SkRect::MakeEmpty());
+        return filler.blitter != nullptr;
+    };
+    auto fill = [&](Filler& filler, const VertState& state, const SkRasterClip& clip) {
+        if (filler.triColorShader && !filler.triColorShader->update(ctmInverse, positions, dstColors,
+                                                                    state.f0, state.f1, state.f2)) {
+            return;
         }
 
         std::optional<SkMatrix> localM;
-        if (!transformShader || ((localM = texture_to_matrix(state, positions, texCoords)) &&
-                                 transformShader->update(SkMatrix::Concat(*localM, ctmInverse)))) {
-            fill_triangle(state, blitter, *fRC, dev2, dev3);
+        if (!filler.transformShader ||
+            ((localM = texture_to_matrix(state, positions, texCoords)) &&
+             filler.transformShader->update(SkMatrix::Concat(*localM, ctmInverse)))) {
+            fill_triangle(state, filler.blitter, clip, dev2, dev3);
         }
+    };
+
+    VertState state(vertexCount, indices, indexCount);
+    VertState::Proc vertProc = state.chooseProc(info.mode());
+
+    if (paintShader && dev2) {
+        const SkRect bounds = SkRect::BoundsOrEmpty({dev2, static_cast<size_t>(vertexCount)});
+        SkIRect area = bounds.roundOut();
+        const auto boundsOf = [&](int f0, int f1, int f2) {
+            const SkPoint corners[] = {dev2[f0], dev2[f1], dev2[f2]};
+            return SkRect::BoundsOrEmpty(corners);
+        };
+        int64_t covered = 0;
+        size_t count = 0;
+        if (fits_strips(bounds) && area.intersect(fRC->getBounds())) {
+            VertState each(vertexCount, indices, indexCount);
+            for (; vertProc(&each); ++count) {
+                covered += covered_pixels(boundsOf(each.f0, each.f1, each.f2), area);
+            }
+        }
+        if (RasterWorthSplittingTriangles(covered, count)) {
+            TriangleStrips strips(area, area.width() > 2 * area.height());
+            std::vector<std::array<int, 3>> triangles;
+            triangles.reserve(count);
+            VertState each(vertexCount, indices, indexCount);
+            while (vertProc(&each)) {
+                strips.add(static_cast<int>(triangles.size()), boundsOf(each.f0, each.f1, each.f2));
+                triangles.push_back({each.f0, each.f1, each.f2});
+            }
+            RasterParallel<Filler>(strips.count(), prepare, [&](Filler& filler, int i) {
+                SkRasterClip clip(*fRC);
+                clip.op(strips.strip(i), SkClipOp::kIntersect);
+                VertState triangle(vertexCount, indices, indexCount);
+                for (int id : strips.fIds[i]) {
+                    triangle.f0 = triangles[id][0];
+                    triangle.f1 = triangles[id][1];
+                    triangle.f2 = triangles[id][2];
+                    fill(filler, triangle, clip);
+                }
+            });
+            return;
+        }
+    }
+
+    Filler filler;
+    if (!prepare(filler)) {
+        return;
+    }
+    while (vertProc(&state)) {
+        fill(filler, state, *fRC);
     }
 }
 
@@ -351,5 +456,111 @@ void Draw::drawVertices(const SkVertices* vertices,
 
     this->drawFixedVertices(
             vertices, std::move(blender), paint, *ctmInv, dev2, dev3, &outerAlloc, skipColorXform);
+}
+
+void Draw::drawTriangles(SkSpan<const SkPoint> positions,
+                         const SkData& uniforms,
+                         const std::function<SkPaint(sk_sp<SkData>)>& makePaint,
+                         const std::function<void(int, void*)>& writeTriangle) const {
+    if (fRC->isEmpty() || !fCTM->invert()) {
+        return;
+    }
+    const SkSurfaceProps props = SkSurfacePropsCopyOrDefault(fProps);
+
+    struct Filler {
+        SkSTArenaAlloc<4096> alloc;
+        void* uniforms = nullptr;
+        SkPaint paint;
+        SkBlitter* blitter = nullptr;
+    };
+    auto prepare = [&](Filler& filler) {
+        // The paint's shader owns these bytes and reads them again for every triangle.
+        sk_sp<SkData> own = SkData::MakeWithCopy(uniforms.data(), uniforms.size());
+        filler.uniforms = own->writable_data();
+        filler.paint = makePaint(std::move(own));
+        filler.blitter = SkCreateRasterPipelineBlitter(fDst,
+                                                       filler.paint,
+                                                       *fCTM,
+                                                       &filler.alloc,
+                                                       fRC->clipShader(),
+                                                       props,
+                                                       SkRect::MakeEmpty());
+        return filler.blitter != nullptr;
+    };
+    auto fill = [&](Filler& filler, int id, const SkRasterClip& clip,
+                    const SkPoint dev2[], const SkPoint3 dev3[]) {
+        VertState corners(3, nullptr, 0);
+        corners.f0 = 0;
+        corners.f1 = 1;
+        corners.f2 = 2;
+        writeTriangle(id, filler.uniforms);
+        fill_triangle(corners, filler.blitter, clip, dev2, dev3);
+    };
+
+    const int count = SkToInt(positions.size() / 3);
+    if (fCTM->hasPerspective()) {
+        Filler filler;
+        if (!prepare(filler)) {
+            return;
+        }
+        for (int id = 0; id < count; ++id) {
+            SkPoint3 dev3[3];
+            fCTM->mapPointsToHomogeneous({dev3, 3}, positions.subspan(3 * id, 3));
+            if (SkIsFinite((const SkScalar*)dev3, 3 * 3)) {
+                fill(filler, id, *fRC, nullptr, dev3);
+            }
+        }
+        return;
+    }
+
+    struct Triangle {
+        SkPoint dev2[3];
+        int id;
+    };
+    std::vector<Triangle> visible;
+    visible.reserve(count);
+    const SkRect clipBounds = SkRect::Make(fRC->getBounds().makeOutset(1, 1));
+    SkRect bounds = SkRect::MakeEmpty();
+    bool fits = true;
+    for (int id = 0; id < count; ++id) {
+        Triangle triangle{{}, id};
+        fCTM->mapPoints({triangle.dev2, 3}, positions.subspan(3 * id, 3));
+        // drawVertices drops an empty triangle too; one outside the clip would fill nothing.
+        const SkRect b = SkRect::BoundsOrEmpty(triangle.dev2);
+        if (!b.isEmpty() && SkRect::Intersects(b, clipBounds)) {
+            visible.push_back(triangle);
+            bounds.join(b);
+            fits = fits && fits_strips(b);
+        }
+    }
+
+    SkIRect area = bounds.roundOut();
+    int64_t covered = 0;
+    for (const Triangle& triangle : visible) {
+        covered += covered_pixels(SkRect::BoundsOrEmpty(triangle.dev2), fRC->getBounds());
+    }
+    if (fits && area.intersect(fRC->getBounds()) &&
+        RasterWorthSplittingTriangles(covered, visible.size())) {
+        TriangleStrips strips(area, /*columns=*/false);
+        for (size_t i = 0; i < visible.size(); ++i) {
+            strips.add(static_cast<int>(i), SkRect::BoundsOrEmpty(visible[i].dev2));
+        }
+        RasterParallel<Filler>(strips.count(), prepare, [&](Filler& filler, int i) {
+            SkRasterClip clip(*fRC);
+            clip.op(strips.strip(i), SkClipOp::kIntersect);
+            for (int index : strips.fIds[i]) {
+                fill(filler, visible[index].id, clip, visible[index].dev2, nullptr);
+            }
+        });
+        return;
+    }
+
+    Filler filler;
+    if (visible.empty() || !prepare(filler)) {
+        return;
+    }
+    for (const Triangle& triangle : visible) {
+        fill(filler, triangle.id, *fRC, triangle.dev2, nullptr);
+    }
 }
 }  // namespace skcpu

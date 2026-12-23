@@ -73,6 +73,10 @@ config("default") {
     # GMs more consistent in the transition.
     cflags += [ "-ffp-contract=off" ]
   }
+  if (is_clang && is_win) {
+    # clang-cl fuses multiply and add under /arch:AVX2, which would change the raster stages' bits.
+    cflags += [ "/clang:-ffp-contract=off" ]
+  }
 
   if (is_win) {
     if (is_clang && current_cpu == "arm64") {
