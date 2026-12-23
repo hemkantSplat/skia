@@ -140,7 +140,9 @@ bool CommandBuffer::addRenderPass(const RenderPassDesc& renderPassDesc,
     }
 
     dstReadBounds.offset(fReplayTranslation);
-    if (!dstReadBounds.intersect(fRenderTargetBounds)) {
+    // The copy can start before the render target (it is larger than the draws that read it, and an
+    // MSAA attachment can be smaller than the resolve target), so its origin is never clipped.
+    if (!SkIRect::Intersects(dstReadBounds, fRenderTargetBounds)) {
         // The draws within the RenderPass that would sample from the dstCopy have been translated
         // off screen. Set the bounds to empty and let the GPU clipping do its job.
         dstReadBounds = SkIRect::MakeEmpty();
