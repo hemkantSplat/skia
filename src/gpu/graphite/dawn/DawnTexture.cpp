@@ -81,15 +81,6 @@ wgpu::Texture DawnTexture::MakeDawnTexture(const DawnSharedContext* sharedContex
     return texture;
 }
 
-static bool has_transient_usage(const TextureInfo& info) {
-#if !defined(__EMSCRIPTEN__)
-    const auto& dawnInfo = TextureInfoPriv::Get<DawnTextureInfo>(info);
-    return dawnInfo.fUsage & wgpu::TextureUsage::TransientAttachment;
-#else
-    return false;
-#endif
-}
-
 DawnTexture::DawnTexture(const DawnSharedContext* sharedContext,
                          SkISize dimensions,
                          const TextureInfo& info,
@@ -101,7 +92,9 @@ DawnTexture::DawnTexture(const DawnSharedContext* sharedContext,
         : Texture(sharedContext,
                   dimensions,
                   info,
-                  /*isTransient=*/has_transient_usage(info),
+                  // Desktop cards give transient attachments full memory. Counted as none, the cache limit never
+                  // removed them, and every surface size left its multisample and depth textures on the card.
+                  /*isTransient=*/false,
                   /*mutableState=*/nullptr,
                   ownership,
                   label)
